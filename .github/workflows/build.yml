@@ -53,7 +53,6 @@ jobs:
           </manifest>
           XML
 
-          # ---------- custom icon ----------
           pip install pillow -q
           python3 - <<'PY'
           from PIL import Image, ImageDraw
@@ -74,7 +73,6 @@ jobs:
           im.save('src/main/res/mipmap-xxxhdpi/ic_launcher.png')
           PY
 
-          # ---------- MainActivity ----------
           cat > $PKG/MainActivity.java <<'JAVA1'
           package com.trafficlanes2.remake;
 
@@ -120,7 +118,6 @@ jobs:
           }
           JAVA1
 
-          # ---------- GameView ----------
           cat > $PKG/GameView.java <<'JAVA2'
           package com.trafficlanes2.remake;
 
@@ -135,7 +132,9 @@ jobs:
           import android.graphics.DashPathEffect;
           import android.graphics.Paint;
           import android.graphics.Path;
+          import android.graphics.RadialGradient;
           import android.graphics.RectF;
+          import android.graphics.Shader;
           import android.graphics.Typeface;
           import android.net.Uri;
           import android.os.Build;
@@ -150,27 +149,41 @@ jobs:
 
           public class GameView extends SurfaceView implements SurfaceHolder.Callback, Runnable {
               // World = reference screenshot space (1080 x 2280)
-              static final float WW = 1080f, WH = 2280f, CX = 412f, CY = 940f, R = 70f, LANE = 11f;
-              // Road arms, outside -> roundabout
+              static final float WW = 1080f, WH = 2280f, CX = 412f, CY = 940f, R = 70f, LANE = 9f;
+              // Vehicle sizes (world px). Semi: tractor + trailer pivoting on a kingpin.
+              static final float CAR_L = 22f, CAR_W = 11f;
+              static final float TL = 30f, TW = 12f;        // tractor
+              static final float TRL = 62f, TRW = 12.5f;    // trailer
+              static final float KP = 4f;                   // kingpin: distance behind tractor centre
+              static final float TD = 50f;                  // kingpin -> trailer axle
+              static final float TC = 26f;                  // kingpin -> trailer centre
+
+              // Roundabout arms, outside -> roundabout
               static final float[][][] ARMS = {
-                  {{540, -80}, {500, 300}, {450, 600}, {425, 800}, {412, 870}},
-                  {{-80, 880}, {150, 900}, {300, 925}, {342, 940}},
-                  {{-80, 2100}, {60, 1900}, {200, 1700}, {330, 1500}, {395, 1300}, {405, 1100}, {412, 1010}},
-                  {{1160, 1215}, {800, 1250}, {560, 1260}, {500, 1150}, {478, 964}},
-                  {{1160, 640}, {800, 650}, {560, 640}, {470, 640}, {445, 740}, {425, 800}, {412, 870}}};
-              static final float[] ANG = {-90, 180, 90, 20, -90};
-              static final int[] MK = {0, 1, 2, 3, 0};
+                  {{540, -80}, {500, 300}, {470, 440}, {450, 600}, {425, 800}, {412, 870}},                                   // 0 N
+                  {{-80, 880}, {150, 900}, {300, 925}, {342, 940}},                                                           // 1 W
+                  {{-80, 1960}, {60, 1800}, {200, 1640}, {330, 1520}, {440, 1440}, {415, 1360}, {405, 1300}, {405, 1100}, {412, 1010}}, // 2 S
+                  {{1160, 1215}, {800, 1245}, {600, 1270}, {520, 1200}, {490, 1100}, {478, 964}},                             // 3 E
+                  {{1160, 640}, {800, 650}, {560, 640}, {470, 640}, {445, 740}, {425, 800}, {412, 870}},                      // 4 NE
+                  {{-80, 330}, {200, 365}, {400, 420}, {472, 445}, {450, 600}, {425, 800}, {412, 870}}};                      // 5 NW
+              static final float[] ANG = {-90, 180, 90, 20, -90, -90};
+              // Dual carriageway (through road) east -> south-west
+              static final float[][] HW = {{1160, 1320}, {800, 1340}, {560, 1385}, {440, 1440}, {330, 1520}, {200, 1640}, {60, 1800}, {-80, 1960}};
+              static final int[] MK = {0, 1, 2, 3, 0, 0, -1, -1};
               static final float[][] MPOS = {{435, 770}, {230, 915}, {400, 1180}, {500, 1150}};
               static final int[] PAL = {0xFFE8E8E8, 0xFF1E1E22, 0xFFB32424, 0xFF2B4C8C, 0xFFD9A441, 0xFF8A8F96, 0xFF3E7D4A, 0xFFF4F4F4};
+              static final int[] CAB = {0xFFC03030, 0xFF2B5CA8, 0xFFF0F0F0, 0xFF2E7D4F, 0xFFE0A030, 0xFF30343C};
+              static final int[] TRAILER = {0xFFEFEFEF, 0xFFD8D8D8, 0xFFB8C4D4, 0xFFE8E0C8};
               static final String[] MENU = {"Select map", "Tutorial", "About", "Settings", "Found a bug?", "Rate game", "Exit"};
-              static final String TUT = "Cars drive on their own.\nTap a round marker to close\nor open that road.\nEach car that gets through = 1 point.\n20 stopped cars for 5s = game over.";
-              static final String ABOUT = "Traffic Lanes 2 - remake\nRoundabout map, left-hand traffic\nVersion 1.0";
+              static final String TUT = "Cars and semi trucks drive on their own.\nTap a round marker to close\nor open that road.\nEach vehicle that gets through = 1 point.\n20 stopped vehicles for 5s = game over.";
+              static final String ABOUT = "Traffic Lanes 2 - remake\nRoundabout map, left-hand traffic\nVersion 1.1";
               static final String BUG = "Found a bug?\nSend the build log or a screenshot\nto the developer. Thanks!";
 
               static class Route { float[] x, y, c; int n, arm; float len; }
               static class Car {
                   Route r; float s, sp, mx, len, wid, x, y, px, py, hx = 0, hy = 1, ox, oy, ghost, stuck;
                   int col, idx; boolean truck;
+                  float tx, ty, ta, kx, ky; int tcol;
               }
 
               Thread th;
@@ -179,7 +192,8 @@ jobs:
               int sw, sh;
               float scale = 1, camX, camY, viewW = WW, viewH = WH, u = 1;
               Bitmap bg;
-              float[][][] S = new float[5][][];
+              float[][][] S = new float[6][][];
+              float[][] SH;
               ArrayList<Route> routes = new ArrayList<>();
               ArrayList<Car> cars = new ArrayList<>();
               Random rnd = new Random();
@@ -191,7 +205,7 @@ jobs:
               boolean night, warm;
               int density, score;
               boolean[] closed = new boolean[4];
-              float[] spawnT = new float[5];
+              float[] spawnT = new float[8];
               float playT, overT;
               String tTitle = "", tBody = "";
               SharedPreferences sp;
@@ -227,10 +241,25 @@ jobs:
                   return a.toArray(new float[0][]);
               }
 
+              void addRoute(ArrayList<float[]> pts, int arm) {
+                  Route r = new Route();
+                  r.n = pts.size();
+                  r.x = new float[r.n]; r.y = new float[r.n]; r.c = new float[r.n];
+                  for (int i = 0; i < r.n; i++) {
+                      r.x[i] = pts.get(i)[0];
+                      r.y[i] = pts.get(i)[1];
+                      if (i > 0) r.c[i] = r.c[i - 1] + (float) Math.hypot(r.x[i] - r.x[i - 1], r.y[i] - r.y[i - 1]);
+                  }
+                  r.len = r.c[r.n - 1];
+                  r.arm = arm;
+                  routes.add(r);
+              }
+
               void initRoutes() {
-                  for (int i = 0; i < 5; i++) S[i] = smooth(ARMS[i]);
-                  for (int a = 0; a < 5; a++) {
-                      for (int b = 0; b < 5; b++) {
+                  for (int i = 0; i < 6; i++) S[i] = smooth(ARMS[i]);
+                  SH = smooth(HW);
+                  for (int a = 0; a < 6; a++) {
+                      for (int b = 0; b < 6; b++) {
                           if (a == b || ANG[a] == ANG[b]) continue;
                           ArrayList<float[]> pts = new ArrayList<>();
                           for (float[] q : S[a]) pts.add(q);
@@ -240,22 +269,28 @@ jobs:
                               pts.add(new float[]{CX + R * (float) Math.cos(Math.toRadians(t)), CY + R * (float) Math.sin(Math.toRadians(t))});
                           }
                           for (int i = S[b].length - 1; i >= 0; i--) pts.add(S[b][i]);
-                          Route r = new Route();
-                          r.n = pts.size();
-                          r.x = new float[r.n]; r.y = new float[r.n]; r.c = new float[r.n];
-                          for (int i = 0; i < r.n; i++) {
-                              r.x[i] = pts.get(i)[0];
-                              r.y[i] = pts.get(i)[1];
-                              if (i > 0) r.c[i] = r.c[i - 1] + (float) Math.hypot(r.x[i] - r.x[i - 1], r.y[i] - r.y[i - 1]);
-                          }
-                          r.len = r.c[r.n - 1];
-                          r.arm = a;
-                          routes.add(r);
+                          addRoute(pts, a);
                       }
                   }
+                  ArrayList<float[]> w = new ArrayList<>(Arrays.asList(SH));
+                  addRoute(w, 6);
+                  ArrayList<float[]> e = new ArrayList<>();
+                  for (int i = SH.length - 1; i >= 0; i--) e.add(SH[i]);
+                  addRoute(e, 7);
               }
 
-              // ---------------- background map ----------------
+              // ---------------- background map (procedural recreation) ----------------
+              Path pathOf(float[][] pts, float minDist) {
+                  Path path = new Path();
+                  boolean pen = false;
+                  for (float[] q : pts) {
+                      if (minDist <= 0 || Math.hypot(q[0] - CX, q[1] - CY) > minDist) {
+                          if (!pen) { path.moveTo(q[0], q[1]); pen = true; } else path.lineTo(q[0], q[1]);
+                      } else pen = false;
+                  }
+                  return path;
+              }
+
               void buildMap() {
                   Bitmap b = Bitmap.createBitmap((int) WW, (int) WH, Bitmap.Config.RGB_565);
                   Canvas c = new Canvas(b);
@@ -268,62 +303,154 @@ jobs:
                           bg = b;
                           return;
                       }
-                  } catch (Exception e) { /* no custom map, draw procedural one */ }
+                  } catch (Exception e) { /* no custom map, draw the recreated one */ }
                   Paint q = new Paint(Paint.ANTI_ALIAS_FLAG);
-                  Random rn = new Random(7);
-                  c.drawColor(0xFF8A8A5C);
-                  q.setColor(0xFF7FA650);
-                  c.drawRoundRect(new RectF(500, 700, 1100, 1190), 30, 30, q);
-                  for (int i = 0; i < 700; i++) {
+                  Random rn = new Random(11);
+                  c.drawColor(0xFF8D8963);
+                  // dry dirt patches
+                  q.setColor(0xFFA39871);
+                  for (int i = 0; i < 30; i++) {
+                      float dx0 = rn.nextFloat() * WW, dy0 = rn.nextFloat() * WH;
+                      c.drawOval(new RectF(dx0, dy0, dx0 + 40 + rn.nextFloat() * 90, dy0 + 30 + rn.nextFloat() * 70), q);
+                  }
+                  // big open field with dirt fading in at the west edge
+                  q.setShader(new RadialGradient(880, 970, 360, new int[]{0xFF7BA650, 0xFF70994A, 0xFF8F9366}, new float[]{0f, .6f, 1f}, Shader.TileMode.CLAMP));
+                  c.drawOval(new RectF(520, 680, 1240, 1250), q);
+                  q.setShader(null);
+                  // median strip between the east road and the dual carriageway
+                  q.setStyle(Paint.Style.STROKE);
+                  q.setStrokeCap(Paint.Cap.ROUND);
+                  q.setStrokeWidth(34);
+                  q.setColor(0xFF6F8E4B);
+                  c.drawPath(pathOf(smooth(new float[][]{{1160, 1268}, {800, 1293}, {640, 1320}}), 0), q);
+                  q.setStyle(Paint.Style.FILL);
+                  // park west of the south road
+                  q.setColor(0xFF6C8C48);
+                  c.drawRoundRect(new RectF(190, 1000, 390, 1480), 70, 70, q);
+                  // trees
+                  int[] tc = {0xFF3F5E2A, 0xFF4F7035, 0xFF5A7D3C};
+                  for (int i = 0; i < 1000; i++) {
                       float x = rn.nextFloat() * WW, y = rn.nextFloat() * WH;
-                      if (x > 480 && y > 680 && y < 1210) continue;
-                      q.setColor(rn.nextBoolean() ? 0xFF48692F : 0xFF5C7B3A);
-                      c.drawCircle(x, y, 8 + rn.nextFloat() * 16, q);
+                      boolean park = x > 190 && x < 380 && y > 1000 && y < 1480;
+                      if (x > 500 && y > 690 && y < 1240) continue;
+                      if (!park && rn.nextInt(3) != 0) continue;
+                      float rr = 7 + rn.nextFloat() * 9;
+                      q.setColor(0x33000000);
+                      c.drawCircle(x + 3, y + 3, rr, q);
+                      q.setColor(tc[rn.nextInt(3)]);
+                      c.drawCircle(x, y, rr, q);
                   }
-                  int[] bc = {0xFFD8D6CE, 0xFFBDB8AE, 0xFFE4E2DA, 0xFF9C9A92};
-                  float[][] reg = {{20, 300, 280, 520}, {20, 1080, 200, 420}, {620, 1500, 330, 500}, {580, 150, 420, 400}};
-                  for (int i = 0; i < 36; i++) {
-                      float[] g = reg[i % 4];
-                      float x = g[0] + rn.nextFloat() * g[2], y = g[1] + rn.nextFloat() * g[3];
-                      q.setColor(bc[rn.nextInt(4)]);
-                      c.drawRect(x, y, x + 40 + rn.nextFloat() * 50, y + 40 + rn.nextFloat() * 50, q);
-                  }
-                  Paint rp = new Paint(Paint.ANTI_ALIAS_FLAG);
-                  rp.setStyle(Paint.Style.STROKE);
-                  rp.setStrokeCap(Paint.Cap.ROUND);
-                  rp.setStrokeJoin(Paint.Join.ROUND);
-                  rp.setStrokeWidth(62);
-                  rp.setColor(0xFF3C3E44);
-                  for (int i = 0; i < 5; i++) {
-                      Path path = new Path();
-                      for (int k = 0; k < S[i].length; k++) {
-                          if (k == 0) path.moveTo(S[i][k][0], S[i][k][1]); else path.lineTo(S[i][k][0], S[i][k][1]);
+                  // houses and buildings (roofs only, nothing parked anywhere)
+                  int[] roof = {0xFFDAD8D0, 0xFFC4BFB4, 0xFFE8E6DE, 0xFFA9A59B, 0xFFB9604A};
+                  float[][] reg = {{60, 430, 300, 320}, {520, 410, 500, 160}, {40, 1000, 140, 440}, {830, 1380, 220, 320},
+                      {40, 1800, 300, 360}, {520, 1900, 500, 320}, {600, 150, 400, 220}};
+                  for (float[] g : reg) {
+                      for (int i = 0; i < 8; i++) {
+                          float x = g[0] + rn.nextFloat() * g[2], y = g[1] + rn.nextFloat() * g[3];
+                          float w = 34 + rn.nextFloat() * 40, h = 30 + rn.nextFloat() * 34;
+                          q.setColor(0x44000000);
+                          c.drawRect(x + 4, y + 4, x + w + 4, y + h + 4, q);
+                          q.setColor(roof[rn.nextInt(roof.length)]);
+                          c.drawRect(x, y, x + w, y + h, q);
+                          q.setColor(0x22000000);
+                          c.drawRect(x + w / 2 - 1, y, x + w / 2 + 1, y + h, q);
+                          if (rn.nextInt(4) == 0) {
+                              q.setColor(0xFF6FC3CF);
+                              c.drawRect(x + w + 8, y + 4, x + w + 26, y + 20, q);
+                          }
                       }
-                      c.drawPath(path, rp);
                   }
-                  c.drawCircle(CX, CY, R, rp);
+                  // empty car park (bay lines only)
+                  q.setColor(0xFF807F80);
+                  c.drawRect(80, 1060, 200, 1150, q);
+                  q.setColor(0xFFE0E0DA);
+                  for (int x = 86; x < 200; x += 12) c.drawRect(x, 1064, x + 1.5f, 1086, q);
+                  for (int x = 86; x < 200; x += 12) c.drawRect(x, 1124, x + 1.5f, 1146, q);
+                  // large warehouse with solar panels
+                  c.save();
+                  c.rotate(-20, 620, 1600);
+                  q.setColor(0x55000000);
+                  c.drawRect(488, 1440, 828, 1800, q);
+                  q.setColor(0xFFC9C9C4);
+                  c.drawRect(480, 1430, 820, 1790, q);
+                  q.setColor(0xFFD9D9D5);
+                  c.drawRect(640, 1430, 800, 1560, q);
+                  q.setColor(0xFF3B4658);
+                  c.drawRect(520, 1580, 760, 1760, q);
+                  q.setColor(0xFF6E7C92);
+                  q.setStrokeWidth(1.5f);
+                  q.setStyle(Paint.Style.STROKE);
+                  for (int x = 520; x <= 760; x += 20) c.drawLine(x, 1580, x, 1760, q);
+                  for (int y = 1580; y <= 1760; y += 20) c.drawLine(520, y, 760, y, q);
+                  q.setStyle(Paint.Style.FILL);
+                  c.restore();
+                  // dark shed on the right edge
+                  Path shed = new Path();
+                  shed.moveTo(1010, 830); shed.lineTo(1100, 870); shed.lineTo(1100, 1010); shed.lineTo(1030, 1010); shed.close();
+                  q.setColor(0xFF2A2A2E);
+                  c.drawPath(shed, q);
+                  // footpaths
+                  q.setStyle(Paint.Style.STROKE);
+                  q.setStrokeWidth(5);
+                  q.setColor(0xFFC8BE9E);
+                  c.drawPath(pathOf(smooth(new float[][]{{60, 1040}, {250, 1110}, {320, 1250}, {330, 1420}}), 0), q);
+                  c.drawPath(pathOf(smooth(new float[][]{{540, 720}, {760, 760}, {980, 700}}), 0), q);
+                  c.drawPath(pathOf(smooth(new float[][]{{520, 1000}, {640, 1100}, {900, 1160}}), 0), q);
+                  // roads: kerb then asphalt
+                  q.setStrokeCap(Paint.Cap.ROUND);
+                  q.setStrokeJoin(Paint.Join.ROUND);
+                  for (int pass = 0; pass < 2; pass++) {
+                      q.setStrokeWidth(pass == 0 ? 54 : 46);
+                      q.setColor(pass == 0 ? 0xFFBDB8A6 : 0xFF6D6E72);
+                      for (int i = 0; i < 6; i++) c.drawPath(pathOf(S[i], 0), q);
+                      c.drawPath(pathOf(SH, 0), q);
+                      c.drawCircle(CX, CY, R, q);
+                  }
+                  // roundabout island
+                  q.setStyle(Paint.Style.FILL);
                   q.setColor(0xFF5E8F43);
-                  c.drawCircle(CX, CY, R - 34, q);
-                  rp.setStrokeWidth(3);
-                  rp.setColor(0xFFDADAD0);
-                  rp.setPathEffect(new DashPathEffect(new float[]{22, 22}, 0));
-                  for (int i = 0; i < 5; i++) {
-                      Path path = new Path();
-                      boolean pen = false;
-                      for (int k = 0; k < S[i].length; k++) {
-                          float x = S[i][k][0], y = S[i][k][1];
-                          if (Math.hypot(x - CX, y - CY) > 115) {
-                              if (!pen) { path.moveTo(x, y); pen = true; } else path.lineTo(x, y);
-                          } else pen = false;
+                  c.drawCircle(CX, CY, 44, q);
+                  q.setStyle(Paint.Style.STROKE);
+                  q.setStrokeWidth(4);
+                  q.setColor(0xFFC8C4B8);
+                  c.drawCircle(CX, CY, 44, q);
+                  q.setStyle(Paint.Style.FILL);
+                  q.setColor(0xFF3F5E2A);
+                  c.drawCircle(CX - 14, CY - 8, 9, q);
+                  c.drawCircle(CX + 12, CY + 10, 10, q);
+                  c.drawCircle(CX + 10, CY - 16, 7, q);
+                  // lane markings
+                  q.setStyle(Paint.Style.STROKE);
+                  q.setStrokeCap(Paint.Cap.BUTT);
+                  q.setStrokeWidth(2.5f);
+                  q.setColor(0xFFE6E6E0);
+                  q.setPathEffect(new DashPathEffect(new float[]{18, 18}, 0));
+                  for (int i = 0; i < 6; i++) c.drawPath(pathOf(S[i], 125), q);
+                  c.drawPath(pathOf(SH, 0), q);
+                  q.setPathEffect(null);
+                  // zebra crossings at every roundabout entrance
+                  q.setStrokeWidth(4);
+                  for (int i = 0; i < 6; i++) {
+                      for (int k = 0; k < S[i].length - 1; k++) {
+                          if (Math.hypot(S[i][k][0] - CX, S[i][k][1] - CY) < 128 && k > 0) {
+                              float[] a = S[i][k - 1], bb = S[i][k];
+                              float dx = bb[0] - a[0], dy = bb[1] - a[1], l = (float) Math.hypot(dx, dy);
+                              if (l < 1e-3f) break;
+                              dx /= l; dy /= l;
+                              for (int j = -2; j <= 2; j++) {
+                                  float ox = bb[0] - dy * j * 9f, oy = bb[1] + dx * j * 9f;
+                                  c.drawLine(ox - dx * 6, oy - dy * 6, ox + dx * 6, oy + dy * 6, q);
+                              }
+                              break;
+                          }
                       }
-                      c.drawPath(path, rp);
                   }
                   bg = b;
               }
 
               // ---------------- simulation ----------------
               float interval() {
-                  float[] base = {4.2f, 2.6f, 1.6f};
+                  float[] base = {6.0f, 4.0f, 2.6f};
                   float k = (state == 2) ? Math.max(0.45f, 1f - playT / 200f) : 1f;
                   return base[density] * k;
               }
@@ -336,10 +463,25 @@ jobs:
                   float l = (float) Math.hypot(dx, dy), t = 0;
                   if (l > 1e-4f) {
                       k.hx = dx / l; k.hy = dy / l;
-                      t = Math.min(1f, Math.max(0f, (k.s - r.c[i]) / l));
+                      t = Math.max(0f, (k.s - r.c[i]) / l);
                   }
                   k.px = r.x[i] + dx * t;
                   k.py = r.y[i] + dy * t;
+              }
+
+              // Semi trailer: pivots about the kingpin, rear axle only rolls along the trailer's own heading
+              void trailer(Car k) {
+                  float kx = k.x - KP * k.hx, ky = k.y - KP * k.hy;
+                  float dx = kx - k.kx, dy = ky - k.ky;
+                  int n = 3;
+                  for (int i = 0; i < n; i++) {
+                      float ddx = dx / n, ddy = dy / n;
+                      k.ta += (-ddx * (float) Math.sin(k.ta) + ddy * (float) Math.cos(k.ta)) / TD;
+                  }
+                  k.kx = kx;
+                  k.ky = ky;
+                  k.tx = kx - TC * (float) Math.cos(k.ta);
+                  k.ty = ky - TC * (float) Math.sin(k.ta);
               }
 
               void spawn(int a) {
@@ -347,20 +489,30 @@ jobs:
                   for (Route r : routes) if (r.arm == a) cand.add(r);
                   if (cand.isEmpty()) return;
                   Route r = cand.get(rnd.nextInt(cand.size()));
-                  for (Car o : cars) if (Math.hypot(o.x - r.x[0], o.y - r.y[0]) < 90) return;
+                  for (Car o : cars) {
+                      if (Math.hypot(o.x - r.x[0], o.y - r.y[0]) < 70) return;
+                      if (o.truck && Math.hypot(o.tx - r.x[0], o.ty - r.y[0]) < 70) return;
+                  }
                   Car k = new Car();
                   k.r = r;
-                  k.truck = rnd.nextInt(8) == 0;
-                  k.len = k.truck ? 52 : 30;
-                  k.wid = 16;
-                  k.mx = (k.truck ? 110 : 135) + rnd.nextFloat() * 55;
+                  k.truck = rnd.nextInt(a >= 6 ? 3 : 7) == 0;
+                  k.len = k.truck ? TL : CAR_L;
+                  k.wid = k.truck ? TW : CAR_W;
+                  k.mx = k.truck ? 90 + rnd.nextFloat() * 30 : 120 + rnd.nextFloat() * 50;
                   k.sp = k.mx;
-                  k.col = k.truck ? 0xFFEFEFEF : PAL[rnd.nextInt(PAL.length)];
+                  k.col = k.truck ? CAB[rnd.nextInt(CAB.length)] : PAL[rnd.nextInt(PAL.length)];
+                  k.tcol = TRAILER[rnd.nextInt(TRAILER.length)];
                   place(k);
                   k.ox = k.hy * LANE;
                   k.oy = -k.hx * LANE;
                   k.x = k.px + k.ox;
                   k.y = k.py + k.oy;
+                  if (k.truck) {
+                      k.ta = (float) Math.atan2(k.hy, k.hx);
+                      k.kx = k.x - KP * k.hx;
+                      k.ky = k.y - KP * k.hy;
+                      trailer(k);
+                  }
                   cars.add(k);
               }
 
@@ -372,6 +524,7 @@ jobs:
                   k.oy += (ty - k.oy) * e;
                   k.x = k.px + k.ox;
                   k.y = k.py + k.oy;
+                  if (k.truck) trailer(k);
                   float tg = k.mx;
                   if (k.ghost > 0) {
                       k.ghost -= dt;
@@ -379,18 +532,24 @@ jobs:
                       for (int i = 0; i < cars.size(); i++) {
                           Car o = cars.get(i);
                           if (o == k) continue;
-                          float dx = o.x - k.x, dy = o.y - k.y;
-                          if (dx * dx + dy * dy > 14400f) continue;
-                          float f = dx * k.hx + dy * k.hy;
-                          float lat = Math.abs(dx * k.hy - dy * k.hx);
-                          if (f > 0 && lat < 17f) {
-                              float gap = f - (k.len + o.len) / 2f - 6f;
-                              tg = Math.min(tg, Math.max(0f, gap * 2.2f));
+                          int np = o.truck ? 2 : 1;
+                          for (int j = 0; j < np; j++) {
+                              float qx = j == 0 ? o.x : o.tx, qy = j == 0 ? o.y : o.ty;
+                              float qh = o.truck ? (j == 0 ? TL / 2f : TRL / 2f) : CAR_L / 2f;
+                              float dx = qx - k.x, dy = qy - k.y;
+                              if (dx * dx + dy * dy > 19600f) continue;
+                              float f = dx * k.hx + dy * k.hy;
+                              float lat = Math.abs(dx * k.hy - dy * k.hx);
+                              if (f > 0 && lat < 12.5f) {
+                                  float gap = f - k.len / 2f - qh - 5f;
+                                  tg = Math.min(tg, Math.max(0f, gap * 2.2f));
+                              }
                           }
                       }
                   }
+                  float acc = k.truck ? 130f : 260f, dec = k.truck ? 450f : 700f;
                   float d = tg - k.sp;
-                  k.sp += d > 0 ? Math.min(d, 260f * dt) : Math.max(d, -700f * dt);
+                  k.sp += d > 0 ? Math.min(d, acc * dt) : Math.max(d, -dec * dt);
                   if (k.sp < 3f) {
                       k.stuck += dt;
                       if (k.stuck > 3f) { k.ghost = 1.5f; k.stuck = 0; }
@@ -414,18 +573,19 @@ jobs:
                   }
                   boolean play = state == 2 && !warm;
                   if (play && !over) playT += dt;
-                  for (int a = 0; a < 5; a++) {
+                  for (int a = 0; a < 8; a++) {
                       spawnT[a] -= dt;
                       if (spawnT[a] <= 0) {
                           spawnT[a] = interval() * (0.6f + rnd.nextFloat() * 0.8f);
-                          if (!(play && (over || closed[MK[a]]))) spawn(a);
+                          boolean blocked = play && (over || (MK[a] >= 0 && closed[MK[a]]));
+                          if (!blocked) spawn(a);
                       }
                   }
                   int stopped = 0;
                   for (Iterator<Car> it = cars.iterator(); it.hasNext(); ) {
                       Car k = it.next();
                       step(k, dt);
-                      if (k.s >= k.r.len) {
+                      if (k.s >= k.r.len + (k.truck ? 80f : 0f)) {
                           it.remove();
                           if (play && !over) score++;
                       } else if (k.sp < 8f && k.x > 0 && k.x < WW && k.y > 0 && k.y < WH) stopped++;
@@ -475,7 +635,7 @@ jobs:
                           Canvas c = null;
                           try {
                               c = Build.VERSION.SDK_INT >= 26 ? holder.getSurface().lockHardwareCanvas() : holder.lockCanvas();
-                              if (c != null) draw(c);
+                              if (c != null) render(c);
                           } catch (Exception e) {
                           } finally {
                               if (c != null) {
@@ -489,42 +649,82 @@ jobs:
               }
 
               // ---------------- drawing ----------------
+              static float deg(float rad) { return (float) Math.toDegrees(rad); }
+
               void drawCar(Canvas c, Car k) {
+                  p.setStyle(Paint.Style.FILL);
+                  if (k.truck) {
+                      // trailer first
+                      c.save();
+                      c.translate(k.tx, k.ty);
+                      c.rotate(deg(k.ta));
+                      p.setColor(0x55000000);
+                      c.drawRoundRect(new RectF(-TRL / 2 + 2, -TRW / 2 + 2, TRL / 2 + 2, TRW / 2 + 2), 2, 2, p);
+                      p.setColor(k.tcol);
+                      c.drawRoundRect(new RectF(-TRL / 2, -TRW / 2, TRL / 2, TRW / 2), 2, 2, p);
+                      p.setColor(0x22000000);
+                      for (int i = -24; i <= 24; i += 12) c.drawRect(i - 0.6f, -TRW / 2, i + 0.6f, TRW / 2, p);
+                      p.setColor(0xFF111111);
+                      c.drawRect(-27, -TRW / 2 - 1, -17, -TRW / 2 + 1.5f, p);
+                      c.drawRect(-27, TRW / 2 - 1.5f, -17, TRW / 2 + 1, p);
+                      c.restore();
+                      // tractor
+                      c.save();
+                      c.translate(k.x, k.y);
+                      c.rotate(deg((float) Math.atan2(k.hy, k.hx)));
+                      p.setColor(0x55000000);
+                      c.drawRoundRect(new RectF(-TL / 2 + 2, -TW / 2 + 2, TL / 2 + 2, TW / 2 + 2), 3, 3, p);
+                      p.setColor(k.col);
+                      c.drawRoundRect(new RectF(-TL / 2, -TW / 2, TL / 2, TW / 2), 3, 3, p);
+                      p.setColor(0xFF222B38);
+                      c.drawRect(5, -4.8f, 10, 4.8f, p);
+                      p.setColor(0xFF222222);
+                      c.drawCircle(-KP, 0, 3.5f, p);
+                      c.drawRect(-12, -TW / 2 - 1, -4, -TW / 2 + 1.5f, p);
+                      c.drawRect(-12, TW / 2 - 1.5f, -4, TW / 2 + 1, p);
+                      c.restore();
+                      return;
+                  }
                   c.save();
                   c.translate(k.x, k.y);
-                  c.rotate((float) Math.toDegrees(Math.atan2(k.hy, k.hx)));
-                  p.setStyle(Paint.Style.FILL);
+                  c.rotate(deg((float) Math.atan2(k.hy, k.hx)));
                   p.setColor(0x55000000);
-                  c.drawRoundRect(new RectF(-k.len / 2 + 2, -k.wid / 2 + 3, k.len / 2 + 2, k.wid / 2 + 3), 5, 5, p);
+                  c.drawRoundRect(new RectF(-k.len / 2 + 2, -k.wid / 2 + 2, k.len / 2 + 2, k.wid / 2 + 2), 3, 3, p);
                   p.setColor(k.col);
-                  c.drawRoundRect(new RectF(-k.len / 2, -k.wid / 2, k.len / 2, k.wid / 2), 5, 5, p);
-                  if (k.truck) {
-                      p.setColor(0xFF39424E);
-                      c.drawRect(k.len * 0.25f, -k.wid / 2, k.len / 2 - 2, k.wid / 2, p);
-                  } else {
-                      p.setColor(0x66000000);
-                      c.drawRect(-k.len * 0.15f, -k.wid * 0.36f, k.len * 0.2f, k.wid * 0.36f, p);
-                  }
+                  c.drawRoundRect(new RectF(-k.len / 2, -k.wid / 2, k.len / 2, k.wid / 2), 3, 3, p);
+                  p.setColor(0x66000000);
+                  c.drawRect(-k.len * 0.15f, -k.wid * 0.36f, k.len * 0.2f, k.wid * 0.36f, p);
                   c.restore();
               }
 
               void drawLights(Canvas c, Car k) {
                   c.save();
                   c.translate(k.x, k.y);
-                  c.rotate((float) Math.toDegrees(Math.atan2(k.hy, k.hx)));
+                  c.rotate(deg((float) Math.atan2(k.hy, k.hx)));
                   p.setStyle(Paint.Style.FILL);
                   p.setColor(0x40FFF2B0);
-                  c.drawOval(new RectF(k.len / 2 - 2, -k.wid / 2 - 4, k.len / 2 + 46, k.wid / 2 + 4), p);
+                  c.drawOval(new RectF(k.len / 2 - 2, -k.wid / 2 - 3, k.len / 2 + 38, k.wid / 2 + 3), p);
                   p.setColor(0xFFFFF2B0);
-                  c.drawCircle(k.len / 2, -k.wid / 2 + 3, 2.5f, p);
-                  c.drawCircle(k.len / 2, k.wid / 2 - 3, 2.5f, p);
-                  p.setColor(0xFFFF2A2A);
-                  c.drawCircle(-k.len / 2, -k.wid / 2 + 3, 2f, p);
-                  c.drawCircle(-k.len / 2, k.wid / 2 - 3, 2f, p);
+                  c.drawCircle(k.len / 2, -k.wid / 2 + 2.5f, 1.8f, p);
+                  c.drawCircle(k.len / 2, k.wid / 2 - 2.5f, 1.8f, p);
+                  if (!k.truck) {
+                      p.setColor(0xFFFF2A2A);
+                      c.drawCircle(-k.len / 2, -k.wid / 2 + 2.5f, 1.5f, p);
+                      c.drawCircle(-k.len / 2, k.wid / 2 - 2.5f, 1.5f, p);
+                  }
                   c.restore();
+                  if (k.truck) {
+                      c.save();
+                      c.translate(k.tx, k.ty);
+                      c.rotate(deg(k.ta));
+                      p.setColor(0xFFFF2A2A);
+                      c.drawCircle(-TRL / 2, -TRW / 2 + 2.5f, 1.6f, p);
+                      c.drawCircle(-TRL / 2, TRW / 2 - 2.5f, 1.6f, p);
+                      c.restore();
+                  }
               }
 
-              void draw(Canvas c) {
+              void render(Canvas c) {
                   u = Math.min(sw, sh) / 1080f;
                   c.drawColor(0xFF000000);
                   c.save();
@@ -655,7 +855,7 @@ jobs:
                           list(c, "TRAFFIC LANES 2", MENU, true);
                           tp.setTextAlign(Paint.Align.LEFT);
                           tp.setTextSize(38 * u);
-                          c.drawText("1.0 (remake)", 20 * u, 60 * u, tp);
+                          c.drawText("1.1 (remake)", 20 * u, 60 * u, tp);
                           break;
                       case 1:
                           list(c, "Select map", new String[]{"Darwin Roundabout", "Back"}, false);
@@ -673,7 +873,7 @@ jobs:
                           tp.setTextSize(60 * u);
                           c.drawText(tTitle, sw / 2f, T + 90 * u, tp);
                           tp.setTextAlign(Paint.Align.LEFT);
-                          tp.setTextSize(38 * u);
+                          tp.setTextSize(36 * u);
                           String[] ln = tBody.split("\n");
                           for (int i = 0; i < ln.length; i++) c.drawText(ln[i], L + 40 * u, T + 190 * u + i * 62 * u, tp);
                           tp.setTextSize(34 * u);
