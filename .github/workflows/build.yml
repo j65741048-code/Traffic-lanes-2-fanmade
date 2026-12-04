@@ -1,1 +1,793 @@
+name: Build Traffic Lanes 2 APK
 
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate project files
+        run: |
+          set -e
+          PKG=src/main/java/com/trafficlanes2/remake
+          mkdir -p $PKG src/main/assets src/main/res/mipmap-xxxhdpi
+          echo "rootProject.name = 'TrafficLanes2'" > settings.gradle
+
+          # Optional real map background: put map.jpg / map.png (1080x2280, no Maps UI) in the repo root
+          for f in map.jpg map.jpeg map.png; do
+            if [ -f "$f" ]; then cp "$f" src/main/assets/map.img; fi
+          done
+
+          cat > src/main/AndroidManifest.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Traffic Lanes 2"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="true"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="fullSensor"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout|density|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          XML
+
+          # ---------- custom icon ----------
+          pip install pillow -q
+          python3 - <<'PY'
+          from PIL import Image, ImageDraw
+          S = 192
+          im = Image.new('RGB', (S, S), (28, 74, 84))
+          d = ImageDraw.Draw(im)
+          d.rectangle((70, 0, 122, S), fill=(60, 62, 68))
+          for y in range(6, S, 34):
+              d.rectangle((94, y, 98, y + 16), fill=(230, 230, 215))
+          d.ellipse((38, 38, 154, 154), fill=(60, 62, 68))
+          d.ellipse((74, 74, 118, 118), fill=(94, 143, 67))
+          d.rounded_rectangle((120, 40, 138, 72), radius=4, fill=(230, 80, 60))
+          d.rounded_rectangle((56, 124, 74, 156), radius=4, fill=(240, 200, 70))
+          mask = Image.new('L', (S, S), 0)
+          ImageDraw.Draw(mask).rounded_rectangle((0, 0, S - 1, S - 1), radius=42, fill=255)
+          im = im.convert('RGBA')
+          im.putalpha(mask)
+          im.save('src/main/res/mipmap-xxxhdpi/ic_launcher.png')
+          PY
+
+          # ---------- MainActivity ----------
+          cat > $PKG/MainActivity.java <<'JAVA1'
+          package com.trafficlanes2.remake;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+
+          public class MainActivity extends Activity {
+              GameView gv;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  gv = new GameView(this);
+                  setContentView(gv);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  hideBars();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean f) {
+                  super.onWindowFocusChanged(f);
+                  if (f) hideBars();
+              }
+
+              void hideBars() {
+                  getWindow().getDecorView().setSystemUiVisibility(
+                      View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                      | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                      | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (!gv.back()) super.onBackPressed();
+              }
+          }
+          JAVA1
+
+          # ---------- GameView ----------
+          cat > $PKG/GameView.java <<'JAVA2'
+          package com.trafficlanes2.remake;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.DashPathEffect;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.RectF;
+          import android.graphics.Typeface;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.view.MotionEvent;
+          import android.view.SurfaceHolder;
+          import android.view.SurfaceView;
+          import java.io.InputStream;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.Iterator;
+          import java.util.Random;
+
+          public class GameView extends SurfaceView implements SurfaceHolder.Callback, Runnable {
+              // World = reference screenshot space (1080 x 2280)
+              static final float WW = 1080f, WH = 2280f, CX = 412f, CY = 940f, R = 70f, LANE = 11f;
+              // Road arms, outside -> roundabout
+              static final float[][][] ARMS = {
+                  {{540, -80}, {500, 300}, {450, 600}, {425, 800}, {412, 870}},
+                  {{-80, 880}, {150, 900}, {300, 925}, {342, 940}},
+                  {{-80, 2100}, {60, 1900}, {200, 1700}, {330, 1500}, {395, 1300}, {405, 1100}, {412, 1010}},
+                  {{1160, 1215}, {800, 1250}, {560, 1260}, {500, 1150}, {478, 964}},
+                  {{1160, 640}, {800, 650}, {560, 640}, {470, 640}, {445, 740}, {425, 800}, {412, 870}}};
+              static final float[] ANG = {-90, 180, 90, 20, -90};
+              static final int[] MK = {0, 1, 2, 3, 0};
+              static final float[][] MPOS = {{435, 770}, {230, 915}, {400, 1180}, {500, 1150}};
+              static final int[] PAL = {0xFFE8E8E8, 0xFF1E1E22, 0xFFB32424, 0xFF2B4C8C, 0xFFD9A441, 0xFF8A8F96, 0xFF3E7D4A, 0xFFF4F4F4};
+              static final String[] MENU = {"Select map", "Tutorial", "About", "Settings", "Found a bug?", "Rate game", "Exit"};
+              static final String TUT = "Cars drive on their own.\nTap a round marker to close\nor open that road.\nEach car that gets through = 1 point.\n20 stopped cars for 5s = game over.";
+              static final String ABOUT = "Traffic Lanes 2 - remake\nRoundabout map, left-hand traffic\nVersion 1.0";
+              static final String BUG = "Found a bug?\nSend the build log or a screenshot\nto the developer. Thanks!";
+
+              static class Route { float[] x, y, c; int n, arm; float len; }
+              static class Car {
+                  Route r; float s, sp, mx, len, wid, x, y, px, py, hx = 0, hy = 1, ox, oy, ghost, stuck;
+                  int col, idx; boolean truck;
+              }
+
+              Thread th;
+              volatile boolean running;
+              SurfaceHolder holder;
+              int sw, sh;
+              float scale = 1, camX, camY, viewW = WW, viewH = WH, u = 1;
+              Bitmap bg;
+              float[][][] S = new float[5][][];
+              ArrayList<Route> routes = new ArrayList<>();
+              ArrayList<Car> cars = new ArrayList<>();
+              Random rnd = new Random();
+              Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
+              Paint ip = new Paint(Paint.ANTI_ALIAS_FLAG);
+              volatile int state = 0; // 0 menu, 1 select map, 2 play, 3 text, 4 settings
+              volatile boolean pendingStart, over;
+              boolean night, warm;
+              int density, score;
+              boolean[] closed = new boolean[4];
+              float[] spawnT = new float[5];
+              float playT, overT;
+              String tTitle = "", tBody = "";
+              SharedPreferences sp;
+
+              public GameView(Context ctx) {
+                  super(ctx);
+                  holder = getHolder();
+                  holder.addCallback(this);
+                  sp = ctx.getSharedPreferences("tl2", 0);
+                  night = sp.getBoolean("night", true);
+                  density = sp.getInt("dens", 1);
+                  tp.setTypeface(Typeface.DEFAULT_BOLD);
+                  tp.setColor(Color.WHITE);
+                  ip.setStrokeCap(Paint.Cap.ROUND);
+                  initRoutes();
+                  prewarm();
+              }
+
+              // ---------------- roads & routes ----------------
+              static float[][] smooth(float[][] pts) {
+                  ArrayList<float[]> a = new ArrayList<>(Arrays.asList(pts));
+                  for (int it = 0; it < 3; it++) {
+                      ArrayList<float[]> b = new ArrayList<>();
+                      b.add(a.get(0));
+                      for (int i = 0; i < a.size() - 1; i++) {
+                          float[] p0 = a.get(i), p1 = a.get(i + 1);
+                          b.add(new float[]{.75f * p0[0] + .25f * p1[0], .75f * p0[1] + .25f * p1[1]});
+                          b.add(new float[]{.25f * p0[0] + .75f * p1[0], .25f * p0[1] + .75f * p1[1]});
+                      }
+                      b.add(a.get(a.size() - 1));
+                      a = b;
+                  }
+                  return a.toArray(new float[0][]);
+              }
+
+              void initRoutes() {
+                  for (int i = 0; i < 5; i++) S[i] = smooth(ARMS[i]);
+                  for (int a = 0; a < 5; a++) {
+                      for (int b = 0; b < 5; b++) {
+                          if (a == b || ANG[a] == ANG[b]) continue;
+                          ArrayList<float[]> pts = new ArrayList<>();
+                          for (float[] q : S[a]) pts.add(q);
+                          float a0 = ANG[a], a1 = ANG[b];
+                          while (a1 <= a0) a1 += 360;
+                          for (float t = a0 + 12; t < a1; t += 12) {
+                              pts.add(new float[]{CX + R * (float) Math.cos(Math.toRadians(t)), CY + R * (float) Math.sin(Math.toRadians(t))});
+                          }
+                          for (int i = S[b].length - 1; i >= 0; i--) pts.add(S[b][i]);
+                          Route r = new Route();
+                          r.n = pts.size();
+                          r.x = new float[r.n]; r.y = new float[r.n]; r.c = new float[r.n];
+                          for (int i = 0; i < r.n; i++) {
+                              r.x[i] = pts.get(i)[0];
+                              r.y[i] = pts.get(i)[1];
+                              if (i > 0) r.c[i] = r.c[i - 1] + (float) Math.hypot(r.x[i] - r.x[i - 1], r.y[i] - r.y[i - 1]);
+                          }
+                          r.len = r.c[r.n - 1];
+                          r.arm = a;
+                          routes.add(r);
+                      }
+                  }
+              }
+
+              // ---------------- background map ----------------
+              void buildMap() {
+                  Bitmap b = Bitmap.createBitmap((int) WW, (int) WH, Bitmap.Config.RGB_565);
+                  Canvas c = new Canvas(b);
+                  try {
+                      InputStream in = getContext().getAssets().open("map.img");
+                      Bitmap s = BitmapFactory.decodeStream(in);
+                      in.close();
+                      if (s != null) {
+                          c.drawBitmap(s, null, new RectF(0, 0, WW, WH), null);
+                          bg = b;
+                          return;
+                      }
+                  } catch (Exception e) { /* no custom map, draw procedural one */ }
+                  Paint q = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  Random rn = new Random(7);
+                  c.drawColor(0xFF8A8A5C);
+                  q.setColor(0xFF7FA650);
+                  c.drawRoundRect(new RectF(500, 700, 1100, 1190), 30, 30, q);
+                  for (int i = 0; i < 700; i++) {
+                      float x = rn.nextFloat() * WW, y = rn.nextFloat() * WH;
+                      if (x > 480 && y > 680 && y < 1210) continue;
+                      q.setColor(rn.nextBoolean() ? 0xFF48692F : 0xFF5C7B3A);
+                      c.drawCircle(x, y, 8 + rn.nextFloat() * 16, q);
+                  }
+                  int[] bc = {0xFFD8D6CE, 0xFFBDB8AE, 0xFFE4E2DA, 0xFF9C9A92};
+                  float[][] reg = {{20, 300, 280, 520}, {20, 1080, 200, 420}, {620, 1500, 330, 500}, {580, 150, 420, 400}};
+                  for (int i = 0; i < 36; i++) {
+                      float[] g = reg[i % 4];
+                      float x = g[0] + rn.nextFloat() * g[2], y = g[1] + rn.nextFloat() * g[3];
+                      q.setColor(bc[rn.nextInt(4)]);
+                      c.drawRect(x, y, x + 40 + rn.nextFloat() * 50, y + 40 + rn.nextFloat() * 50, q);
+                  }
+                  Paint rp = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  rp.setStyle(Paint.Style.STROKE);
+                  rp.setStrokeCap(Paint.Cap.ROUND);
+                  rp.setStrokeJoin(Paint.Join.ROUND);
+                  rp.setStrokeWidth(62);
+                  rp.setColor(0xFF3C3E44);
+                  for (int i = 0; i < 5; i++) {
+                      Path path = new Path();
+                      for (int k = 0; k < S[i].length; k++) {
+                          if (k == 0) path.moveTo(S[i][k][0], S[i][k][1]); else path.lineTo(S[i][k][0], S[i][k][1]);
+                      }
+                      c.drawPath(path, rp);
+                  }
+                  c.drawCircle(CX, CY, R, rp);
+                  q.setColor(0xFF5E8F43);
+                  c.drawCircle(CX, CY, R - 34, q);
+                  rp.setStrokeWidth(3);
+                  rp.setColor(0xFFDADAD0);
+                  rp.setPathEffect(new DashPathEffect(new float[]{22, 22}, 0));
+                  for (int i = 0; i < 5; i++) {
+                      Path path = new Path();
+                      boolean pen = false;
+                      for (int k = 0; k < S[i].length; k++) {
+                          float x = S[i][k][0], y = S[i][k][1];
+                          if (Math.hypot(x - CX, y - CY) > 115) {
+                              if (!pen) { path.moveTo(x, y); pen = true; } else path.lineTo(x, y);
+                          } else pen = false;
+                      }
+                      c.drawPath(path, rp);
+                  }
+                  bg = b;
+              }
+
+              // ---------------- simulation ----------------
+              float interval() {
+                  float[] base = {4.2f, 2.6f, 1.6f};
+                  float k = (state == 2) ? Math.max(0.45f, 1f - playT / 200f) : 1f;
+                  return base[density] * k;
+              }
+
+              void place(Car k) {
+                  Route r = k.r;
+                  while (k.idx < r.n - 2 && r.c[k.idx + 1] <= k.s) k.idx++;
+                  int i = k.idx;
+                  float dx = r.x[i + 1] - r.x[i], dy = r.y[i + 1] - r.y[i];
+                  float l = (float) Math.hypot(dx, dy), t = 0;
+                  if (l > 1e-4f) {
+                      k.hx = dx / l; k.hy = dy / l;
+                      t = Math.min(1f, Math.max(0f, (k.s - r.c[i]) / l));
+                  }
+                  k.px = r.x[i] + dx * t;
+                  k.py = r.y[i] + dy * t;
+              }
+
+              void spawn(int a) {
+                  ArrayList<Route> cand = new ArrayList<>();
+                  for (Route r : routes) if (r.arm == a) cand.add(r);
+                  if (cand.isEmpty()) return;
+                  Route r = cand.get(rnd.nextInt(cand.size()));
+                  for (Car o : cars) if (Math.hypot(o.x - r.x[0], o.y - r.y[0]) < 90) return;
+                  Car k = new Car();
+                  k.r = r;
+                  k.truck = rnd.nextInt(8) == 0;
+                  k.len = k.truck ? 52 : 30;
+                  k.wid = 16;
+                  k.mx = (k.truck ? 110 : 135) + rnd.nextFloat() * 55;
+                  k.sp = k.mx;
+                  k.col = k.truck ? 0xFFEFEFEF : PAL[rnd.nextInt(PAL.length)];
+                  place(k);
+                  k.ox = k.hy * LANE;
+                  k.oy = -k.hx * LANE;
+                  k.x = k.px + k.ox;
+                  k.y = k.py + k.oy;
+                  cars.add(k);
+              }
+
+              void step(Car k, float dt) {
+                  place(k);
+                  float tx = k.hy * LANE, ty = -k.hx * LANE;
+                  float e = Math.min(1f, dt * 6f);
+                  k.ox += (tx - k.ox) * e;
+                  k.oy += (ty - k.oy) * e;
+                  k.x = k.px + k.ox;
+                  k.y = k.py + k.oy;
+                  float tg = k.mx;
+                  if (k.ghost > 0) {
+                      k.ghost -= dt;
+                  } else {
+                      for (int i = 0; i < cars.size(); i++) {
+                          Car o = cars.get(i);
+                          if (o == k) continue;
+                          float dx = o.x - k.x, dy = o.y - k.y;
+                          if (dx * dx + dy * dy > 14400f) continue;
+                          float f = dx * k.hx + dy * k.hy;
+                          float lat = Math.abs(dx * k.hy - dy * k.hx);
+                          if (f > 0 && lat < 17f) {
+                              float gap = f - (k.len + o.len) / 2f - 6f;
+                              tg = Math.min(tg, Math.max(0f, gap * 2.2f));
+                          }
+                      }
+                  }
+                  float d = tg - k.sp;
+                  k.sp += d > 0 ? Math.min(d, 260f * dt) : Math.max(d, -700f * dt);
+                  if (k.sp < 3f) {
+                      k.stuck += dt;
+                      if (k.stuck > 3f) { k.ghost = 1.5f; k.stuck = 0; }
+                  } else k.stuck = 0;
+                  k.s += k.sp * dt;
+              }
+
+              void prewarm() {
+                  warm = true;
+                  for (int i = 0; i < 150; i++) update(0.1f);
+                  warm = false;
+              }
+
+              void update(float dt) {
+                  if (pendingStart) {
+                      pendingStart = false;
+                      cars.clear();
+                      Arrays.fill(closed, false);
+                      score = 0; playT = 0; overT = 0; over = false;
+                      prewarm();
+                  }
+                  boolean play = state == 2 && !warm;
+                  if (play && !over) playT += dt;
+                  for (int a = 0; a < 5; a++) {
+                      spawnT[a] -= dt;
+                      if (spawnT[a] <= 0) {
+                          spawnT[a] = interval() * (0.6f + rnd.nextFloat() * 0.8f);
+                          if (!(play && (over || closed[MK[a]]))) spawn(a);
+                      }
+                  }
+                  int stopped = 0;
+                  for (Iterator<Car> it = cars.iterator(); it.hasNext(); ) {
+                      Car k = it.next();
+                      step(k, dt);
+                      if (k.s >= k.r.len) {
+                          it.remove();
+                          if (play && !over) score++;
+                      } else if (k.sp < 8f && k.x > 0 && k.x < WW && k.y > 0 && k.y < WH) stopped++;
+                  }
+                  if (play && !over) {
+                      if (stopped >= 20) overT += dt; else overT = Math.max(0f, overT - dt * 2f);
+                      if (overT >= 5f) over = true;
+                  }
+              }
+
+              // ---------------- loop ----------------
+              @Override public void surfaceCreated(SurfaceHolder h) {
+                  running = true;
+                  th = new Thread(this);
+                  th.start();
+              }
+
+              @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {
+                  sw = w; sh = hh;
+                  cam();
+              }
+
+              @Override public void surfaceDestroyed(SurfaceHolder h) {
+                  running = false;
+                  try { th.join(); } catch (Exception e) { }
+              }
+
+              void cam() {
+                  if (sw == 0 || sh == 0) return;
+                  scale = Math.max(sw / WW, sh / WH);
+                  viewW = sw / scale;
+                  viewH = sh / scale;
+                  camX = Math.max(0f, Math.min(WW - viewW, 480f - viewW / 2f));
+                  camY = Math.max(0f, Math.min(WH - viewH, 950f - viewH / 2f));
+                  u = Math.min(sw, sh) / 1080f;
+              }
+
+              @Override public void run() {
+                  if (bg == null) buildMap();
+                  long last = System.nanoTime();
+                  while (running) {
+                      long now = System.nanoTime();
+                      float dt = Math.min(0.05f, (now - last) / 1e9f);
+                      last = now;
+                      update(dt);
+                      if (sw > 0) {
+                          Canvas c = null;
+                          try {
+                              c = Build.VERSION.SDK_INT >= 26 ? holder.getSurface().lockHardwareCanvas() : holder.lockCanvas();
+                              if (c != null) draw(c);
+                          } catch (Exception e) {
+                          } finally {
+                              if (c != null) {
+                                  try { holder.unlockCanvasAndPost(c); } catch (Exception e) { }
+                              }
+                          }
+                      } else {
+                          try { Thread.sleep(16); } catch (Exception e) { }
+                      }
+                  }
+              }
+
+              // ---------------- drawing ----------------
+              void drawCar(Canvas c, Car k) {
+                  c.save();
+                  c.translate(k.x, k.y);
+                  c.rotate((float) Math.toDegrees(Math.atan2(k.hy, k.hx)));
+                  p.setStyle(Paint.Style.FILL);
+                  p.setColor(0x55000000);
+                  c.drawRoundRect(new RectF(-k.len / 2 + 2, -k.wid / 2 + 3, k.len / 2 + 2, k.wid / 2 + 3), 5, 5, p);
+                  p.setColor(k.col);
+                  c.drawRoundRect(new RectF(-k.len / 2, -k.wid / 2, k.len / 2, k.wid / 2), 5, 5, p);
+                  if (k.truck) {
+                      p.setColor(0xFF39424E);
+                      c.drawRect(k.len * 0.25f, -k.wid / 2, k.len / 2 - 2, k.wid / 2, p);
+                  } else {
+                      p.setColor(0x66000000);
+                      c.drawRect(-k.len * 0.15f, -k.wid * 0.36f, k.len * 0.2f, k.wid * 0.36f, p);
+                  }
+                  c.restore();
+              }
+
+              void drawLights(Canvas c, Car k) {
+                  c.save();
+                  c.translate(k.x, k.y);
+                  c.rotate((float) Math.toDegrees(Math.atan2(k.hy, k.hx)));
+                  p.setStyle(Paint.Style.FILL);
+                  p.setColor(0x40FFF2B0);
+                  c.drawOval(new RectF(k.len / 2 - 2, -k.wid / 2 - 4, k.len / 2 + 46, k.wid / 2 + 4), p);
+                  p.setColor(0xFFFFF2B0);
+                  c.drawCircle(k.len / 2, -k.wid / 2 + 3, 2.5f, p);
+                  c.drawCircle(k.len / 2, k.wid / 2 - 3, 2.5f, p);
+                  p.setColor(0xFFFF2A2A);
+                  c.drawCircle(-k.len / 2, -k.wid / 2 + 3, 2f, p);
+                  c.drawCircle(-k.len / 2, k.wid / 2 - 3, 2f, p);
+                  c.restore();
+              }
+
+              void draw(Canvas c) {
+                  u = Math.min(sw, sh) / 1080f;
+                  c.drawColor(0xFF000000);
+                  c.save();
+                  c.scale(scale, scale);
+                  c.translate(-camX, -camY);
+                  p.setStyle(Paint.Style.FILL);
+                  if (bg != null) c.drawBitmap(bg, 0, 0, null);
+                  if (night) {
+                      p.setColor(0x7A0A1630);
+                      c.drawRect(0, 0, WW, WH, p);
+                  }
+                  for (int i = 0; i < cars.size(); i++) drawCar(c, cars.get(i));
+                  if (night) for (int i = 0; i < cars.size(); i++) drawLights(c, cars.get(i));
+                  if (state == 2) {
+                      for (int m = 0; m < 4; m++) {
+                          p.setStyle(Paint.Style.FILL);
+                          p.setColor(closed[m] ? 0xFFD33A3A : 0xFF3FB36B);
+                          c.drawCircle(MPOS[m][0], MPOS[m][1], 28, p);
+                          p.setColor(Color.WHITE);
+                          if (closed[m]) c.drawRect(MPOS[m][0] - 16, MPOS[m][1] - 4, MPOS[m][0] + 16, MPOS[m][1] + 4, p);
+                          else c.drawCircle(MPOS[m][0], MPOS[m][1], 8, p);
+                      }
+                  }
+                  c.restore();
+                  drawUI(c);
+              }
+
+              float[] rc(int i, int n) {
+                  float pw = Math.min(900 * u, sw * 0.92f), L = (sw - pw) / 2f, bh = 112 * u, th2 = 120 * u;
+                  float top = (sh - (th2 + n * bh)) / 2f, y = top + th2 + i * bh;
+                  return new float[]{L, y, L + pw, y + bh - 4 * u};
+              }
+
+              int hit(float x, float y, int n) {
+                  for (int i = 0; i < n; i++) {
+                      float[] r = rc(i, n);
+                      if (x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]) return i;
+                  }
+                  return -1;
+              }
+
+              void list(Canvas c, String title, String[] it, boolean ic) {
+                  int n = it.length;
+                  float[] f = rc(0, n);
+                  tp.setTextAlign(Paint.Align.CENTER);
+                  tp.setTextSize(76 * u);
+                  c.drawText(title, sw / 2f, f[1] - 34 * u, tp);
+                  for (int i = 0; i < n; i++) {
+                      float[] r = rc(i, n);
+                      p.setStyle(Paint.Style.FILL);
+                      p.setColor(0xDD3FA0AB);
+                      c.drawRect(r[0], r[1], r[2], r[3], p);
+                      if (ic) {
+                          p.setColor(0x55236870);
+                          c.drawRect(r[0], r[1], r[0] + 112 * u, r[3], p);
+                          icon(c, i, r[0] + 56 * u, (r[1] + r[3]) / 2f, 24 * u);
+                      }
+                      tp.setTextAlign(Paint.Align.LEFT);
+                      tp.setTextSize(46 * u);
+                      c.drawText(it[i], r[0] + (ic ? 150 * u : 40 * u), (r[1] + r[3]) / 2f + 16 * u, tp);
+                  }
+              }
+
+              void icon(Canvas c, int id, float cx, float cy, float r) {
+                  ip.setColor(Color.WHITE);
+                  ip.setStrokeWidth(5 * u);
+                  ip.setStyle(Paint.Style.STROKE);
+                  switch (id) {
+                      case 0: {
+                          Path t = new Path();
+                          t.moveTo(cx - r * .6f, cy - r * .8f);
+                          t.lineTo(cx + r * .8f, cy);
+                          t.lineTo(cx - r * .6f, cy + r * .8f);
+                          t.close();
+                          ip.setStyle(Paint.Style.FILL);
+                          c.drawPath(t, ip);
+                          break;
+                      }
+                      case 1:
+                      case 2:
+                          c.drawCircle(cx, cy, r, ip);
+                          ip.setStyle(Paint.Style.FILL);
+                          ip.setTextAlign(Paint.Align.CENTER);
+                          ip.setTextSize(r * 1.4f);
+                          c.drawText(id == 1 ? "?" : "i", cx, cy + r * .5f, ip);
+                          break;
+                      case 3:
+                          c.drawCircle(cx, cy, r * .55f, ip);
+                          ip.setStrokeWidth(8 * u);
+                          for (int k = 0; k < 8; k++) {
+                              double a = Math.toRadians(k * 45);
+                              c.drawLine(cx + (float) Math.cos(a) * r * .7f, cy + (float) Math.sin(a) * r * .7f,
+                                  cx + (float) Math.cos(a) * r, cy + (float) Math.sin(a) * r, ip);
+                          }
+                          break;
+                      case 4:
+                          c.drawRect(cx - r, cy - r * .6f, cx + r, cy + r * .6f, ip);
+                          c.drawLine(cx - r, cy - r * .6f, cx, cy + r * .05f, ip);
+                          c.drawLine(cx + r, cy - r * .6f, cx, cy + r * .05f, ip);
+                          break;
+                      case 5: {
+                          Path s = new Path();
+                          for (int k = 0; k < 10; k++) {
+                              double a = Math.toRadians(-90 + k * 36);
+                              float rr = (k % 2 == 0) ? r : r * .45f;
+                              float x = cx + (float) Math.cos(a) * rr, y = cy + (float) Math.sin(a) * rr;
+                              if (k == 0) s.moveTo(x, y); else s.lineTo(x, y);
+                          }
+                          s.close();
+                          ip.setStyle(Paint.Style.FILL);
+                          c.drawPath(s, ip);
+                          break;
+                      }
+                      default:
+                          c.drawLine(cx + r, cy - r, cx + r, cy + r, ip);
+                          c.drawLine(cx + r, cy - r, cx, cy - r, ip);
+                          c.drawLine(cx + r, cy + r, cx, cy + r, ip);
+                          c.drawLine(cx - r, cy, cx + r * .4f, cy, ip);
+                          c.drawLine(cx - r, cy, cx - r * .4f, cy - r * .5f, ip);
+                          c.drawLine(cx - r, cy, cx - r * .4f, cy + r * .5f, ip);
+                  }
+              }
+
+              void drawUI(Canvas c) {
+                  p.setStyle(Paint.Style.FILL);
+                  switch (state) {
+                      case 0:
+                          list(c, "TRAFFIC LANES 2", MENU, true);
+                          tp.setTextAlign(Paint.Align.LEFT);
+                          tp.setTextSize(38 * u);
+                          c.drawText("1.0 (remake)", 20 * u, 60 * u, tp);
+                          break;
+                      case 1:
+                          list(c, "Select map", new String[]{"Darwin Roundabout", "Back"}, false);
+                          break;
+                      case 4:
+                          list(c, "Settings", new String[]{"Night mode: " + (night ? "ON" : "OFF"),
+                              "Traffic: " + new String[]{"Low", "Medium", "High"}[density], "Back"}, false);
+                          break;
+                      case 3: {
+                          float pw = Math.min(900 * u, sw * 0.92f), ph = 600 * u;
+                          float L = (sw - pw) / 2f, T = (sh - ph) / 2f;
+                          p.setColor(0xE63FA0AB);
+                          c.drawRect(L, T, L + pw, T + ph, p);
+                          tp.setTextAlign(Paint.Align.CENTER);
+                          tp.setTextSize(60 * u);
+                          c.drawText(tTitle, sw / 2f, T + 90 * u, tp);
+                          tp.setTextAlign(Paint.Align.LEFT);
+                          tp.setTextSize(38 * u);
+                          String[] ln = tBody.split("\n");
+                          for (int i = 0; i < ln.length; i++) c.drawText(ln[i], L + 40 * u, T + 190 * u + i * 62 * u, tp);
+                          tp.setTextSize(34 * u);
+                          c.drawText("Tap to go back", L + 40 * u, T + ph - 30 * u, tp);
+                          break;
+                      }
+                      default: {
+                          tp.setTextAlign(Paint.Align.LEFT);
+                          tp.setTextSize(52 * u);
+                          c.drawText("Score: " + score, 30 * u, 90 * u, tp);
+                          float bw = 360 * u, bx = (sw - bw) / 2f;
+                          p.setColor(0x88000000);
+                          c.drawRect(bx, 50 * u, bx + bw, 80 * u, p);
+                          p.setColor(overT > 3f ? 0xFFD33A3A : 0xFFE0B040);
+                          c.drawRect(bx, 50 * u, bx + bw * Math.min(1f, overT / 5f), 80 * u, p);
+                          tp.setTextSize(28 * u);
+                          tp.setTextAlign(Paint.Align.CENTER);
+                          c.drawText("Congestion", sw / 2f, 40 * u, tp);
+                          p.setColor(0xDD3FA0AB);
+                          c.drawRect(sw - 200 * u, 30 * u, sw - 30 * u, 110 * u, p);
+                          tp.setTextSize(38 * u);
+                          c.drawText("Menu", sw - 115 * u, 82 * u, tp);
+                          if (over) {
+                              p.setColor(0xAA000000);
+                              c.drawRect(0, 0, sw, sh, p);
+                              tp.setTextSize(96 * u);
+                              c.drawText("GAME OVER", sw / 2f, sh / 2f - 40 * u, tp);
+                              tp.setTextSize(54 * u);
+                              c.drawText("Score: " + score, sw / 2f, sh / 2f + 40 * u, tp);
+                              tp.setTextSize(40 * u);
+                              c.drawText("Tap to continue", sw / 2f, sh / 2f + 110 * u, tp);
+                          }
+                      }
+                  }
+              }
+
+              // ---------------- input ----------------
+              @Override public boolean onTouchEvent(MotionEvent e) {
+                  if (e.getAction() == MotionEvent.ACTION_UP) tap(e.getX(), e.getY());
+                  return true;
+              }
+
+              void tap(float x, float y) {
+                  switch (state) {
+                      case 0: {
+                          int i = hit(x, y, 7);
+                          if (i == 0) state = 1;
+                          else if (i == 1) { tTitle = "Tutorial"; tBody = TUT; state = 3; }
+                          else if (i == 2) { tTitle = "About"; tBody = ABOUT; state = 3; }
+                          else if (i == 3) state = 4;
+                          else if (i == 4) { tTitle = "Found a bug?"; tBody = BUG; state = 3; }
+                          else if (i == 5) rate();
+                          else if (i == 6) ((Activity) getContext()).finish();
+                          break;
+                      }
+                      case 1: {
+                          int i = hit(x, y, 2);
+                          if (i == 0) { pendingStart = true; state = 2; }
+                          else if (i == 1) state = 0;
+                          break;
+                      }
+                      case 3:
+                          state = 0;
+                          break;
+                      case 4: {
+                          int i = hit(x, y, 3);
+                          if (i == 0) { night = !night; sp.edit().putBoolean("night", night).apply(); }
+                          else if (i == 1) { density = (density + 1) % 3; sp.edit().putInt("dens", density).apply(); }
+                          else if (i == 2) state = 0;
+                          break;
+                      }
+                      default: {
+                          if (over) { state = 0; break; }
+                          if (x > sw - 200 * u && y < 130 * u) { state = 0; break; }
+                          float wx = x / scale + camX, wy = y / scale + camY;
+                          for (int m = 0; m < 4; m++) {
+                              if (Math.hypot(wx - MPOS[m][0], wy - MPOS[m][1]) < 60) closed[m] = !closed[m];
+                          }
+                      }
+                  }
+              }
+
+              void rate() {
+                  try {
+                      Intent in = new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + getContext().getPackageName()));
+                      in.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                      getContext().startActivity(in);
+                  } catch (Exception e) { }
+              }
+
+              boolean back() {
+                  if (state == 0) return false;
+                  state = 0;
+                  return true;
+              }
+          }
+          JAVA2
+
+      - name: Build APK
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build-log.txt
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrafficLanes2-APK
+          path: build/outputs/apk/debug/*.apk
+
+      - name: Upload error log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-error-log
+          path: build-log.txt
+          if-no-files-found: warn
